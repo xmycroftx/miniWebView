@@ -1,5 +1,12 @@
 # WebView2 hosting failure — incident writeup (2026-09-25)
 
+> **Root cause found 2026-11-27** (see the last section): the Program
+> Compatibility Assistant's DPI resolver stamps a `HIGHDPIAWARE` compat layer
+> (`HKCU\...\AppCompatFlags\Layers`) onto the `msedgewebview2.exe` running under
+> this DPI-unaware host; a shimmed runtime can no longer be hosted. The runtime
+> repairs, version bumps, AMD/DComp and Windows Update theories below were all
+> downstream of that.
+
 ## Summary
 
 miniWebView's page area (WebView2) stopped rendering in every build on this machine —
@@ -247,3 +254,51 @@ Not yet verified: a popup/standby on a failed-over process (it should inherit
 the active runtime). Removed the dead `--disable-direct-composition` branch (it
 keyed on a folder name the shipped folder never has, and the matrix shows the
 flag doesn't help anyway).
+
+## Root cause (2026-11-27): PCA's HIGHDPIAWARE layer on msedgewebview2.exe
+
+Recurrence: v0.0.13's failover cycled all three candidates (evergreen
+158.0.4370.45, shipped 154, Beta 159.0.4402.13), all `0x8007139F`. Evergreen
+158.45 had hosted at 16:39-16:49; first failure 18:14; same boot (since 11-23).
+
+Isolated matrix (one process per runtime, fresh UDF): only EdgeWebView
+`158.0.4370.33` hosted. The one difference: every failing runtime's
+`msedgewebview2.exe` path had a `HIGHDPIAWARE` value under
+`HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers`;
+158.33's had none. The key was last written 17:43:28, between the last good
+and first bad launch. Writer: the Program Compatibility Assistant (PcaSvc) -
+`Application-Experience/Program-Compatibility-Assistant` event 17 at 17:43:29,
+`Exe: C:\Users\Oriumpor\Browser\FloatCore3.exe`, `ResolverName: HIGHDPIAWARE`.
+PCA has raised that event against FloatCore3.exe 13 times since 11-07; each
+stamps the browser exe that was running under it. FloatCore3 declares no DPI
+awareness (the manifest's `dpiAware` block is commented out).
+
+Causal test, both directions, fresh UDFs:
+
+| Test | Result |
+|---|---|
+| 158.33, no layer | OK |
+| 158.33, `HIGHDPIAWARE` added | FAIL 0x8007139F |
+| 158.33, layer removed again | OK |
+| 158.45, its layer removed | OK |
+
+This explains every episode: the runtime *in use* goes bad (PCA saw it running
+under us), it persists across reboots (registry), fresh UDFs don't help,
+other runtimes and Edge itself are unaffected, and "repairs" only worked by
+laying down a new, unshimmed version folder.
+
+Fix (app-side, no elevation): before each init attempt the app strips
+`HIGHDPIAWARE` from `Layers` values whose path ends in `\msedgewebview2.exe`,
+logging `COMPAT cleared HIGHDPIAWARE on <path>`; other layers and other exes
+are untouched. Verified 19:16: with 158.45's layer restored, the new build
+cleared all 10 stale WebView2 layers (AMD chipset and RocketLeague entries
+left alone) and hosted first try - on the shipped 154, broken since 11-04.
+Installed copy deployed and hosting on 158.45 first try at 19:17. Failover
+stays as a second line of defence. Backup of the key before testing:
+scratchpad `Layers-backup-20261127.reg`.
+
+Not done / options:
+- Declaring DPI awareness in `app.manifest` may stop PCA targeting the app;
+  untested, and it changes how the frameless skin scales.
+- Machine-wide: `HKLM\SOFTWARE\Policies\Microsoft\Windows\AppCompat`
+  `DisablePCA=1` turns PCA off (system change; revert by deleting the value).

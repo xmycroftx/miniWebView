@@ -177,8 +177,49 @@ namespace FloatCore3
             // beta 157 on 2026-11-01, the shipped 154 on 2026-11-04. so
             // there is no single right runtime: init walks a candidate list
             // and fails over (see webView21_CoreWebView2InitializationCompleted)
+            ClearWebViewCompatLayers();
             _runtimeCandidates = BuildRuntimeCandidates();
             webView21.EnsureCoreWebView2Async(CreateEnvironmentForCandidate(0).GetAwaiter().GetResult());
+        }
+
+        // root cause of the recurring 0x8007139F blank page: the Program
+        // Compatibility Assistant's DPI resolver (PCA event 17, resolver
+        // HIGHDPIAWARE, raised against this DPI-unaware host) stamps a
+        // HIGHDPIAWARE compat layer onto the msedgewebview2.exe it saw running
+        // under us. a shimmed browser process can no longer be hosted - every
+        // later launch of that runtime fails the controller handshake. proven
+        // both ways on 2026-11-27: adding the layer to a working runtime breaks
+        // it, removing it from a broken one fixes it. strip it from webview
+        // browser exes in our own HKCU layers key before each init attempt
+        // (the shim is applied at process creation). other layers and other
+        // exes are left alone
+        private static void ClearWebViewCompatLayers()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers", true))
+                {
+                    if (key == null) { return; }
+                    foreach (string name in key.GetValueNames())
+                    {
+                        if (!name.EndsWith(@"\msedgewebview2.exe", StringComparison.OrdinalIgnoreCase)) { continue; }
+                        var data = key.GetValue(name) as string;
+                        if (data == null) { continue; }
+                        string[] tokens = data.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        string[] kept = tokens.Where(t => !t.Equals("HIGHDPIAWARE", StringComparison.OrdinalIgnoreCase)).ToArray();
+                        if (kept.Length == tokens.Length) { continue; }
+                        // a bare "~" marker carries no layer of its own
+                        if (kept.All(t => t == "~")) { key.DeleteValue(name, false); }
+                        else { key.SetValue(name, string.Join(" ", kept)); }
+                        InitLog("COMPAT cleared HIGHDPIAWARE on " + name);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                InitLog("COMPAT clear failed: " + ex.Message);
+            }
         }
 
         // --- runtime failover ---
@@ -736,6 +777,8 @@ namespace FloatCore3
                         if (IsDisposed || Disposing) { return; }
                         try
                         {
+                            // pca can stamp the layer mid-session
+                            ClearWebViewCompatLayers();
                             int next = (_webviewInitRetries / 2) % _runtimeCandidates.Count;
                             if (next != _runtimeIndex)
                             {
